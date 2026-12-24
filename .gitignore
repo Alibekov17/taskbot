@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Окружение и секреты
+.env
+.env.*
+!.env.example
+
+# База данных SQLite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Иде и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
