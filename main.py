@@ -76,8 +76,84 @@ REMINDER_CHECK_INTERVAL = 10  # секунд
 MAX_TASK_TEXT = 500           # максимум символов в тексте задачи
 MAX_TASKS_SHOWN = 100         # максимум задач, показываемых в /list
 
-# Часовой пояс для ввода/отображения времени (UTC+3). В БД время всегда хранится в UTC.
+# Часовой пояс по умолчанию (UTC+3). У каждого пользователя может быть свой — см. users.timezone.
 USER_TZ = timezone(timedelta(hours=3))
+DEFAULT_TZ = "moscow"
+
+# Поддерживаемые города: Россия (без перехода на летнее время) → фиксированный offset.
+_TZ_CITIES: list[tuple[str, str, float]] = [
+    ("Москва", "moscow", 3),
+    ("Санкт-Петербург", "spb", 3),
+    ("Калининград", "kaliningrad", 2),
+    ("Самара", "samara", 4),
+    ("Екатеринбург", "ekaterinburg", 5),
+    ("Новосибирск", "novosibirsk", 7),
+    ("Красноярск", "krasnoyarsk", 7),
+    ("Иркутск", "irkutsk", 8),
+    ("Владивосток", "vladivostok", 10),
+]
+_BY_CITY: dict[str, tuple[str, float]] = {code: (label, hours) for label, code, hours in _TZ_CITIES}
+
+# Алиас (как пишет пользователь) → код города. Важно: Питер/СПб — именно spb, а не Москва.
+_TZ_ALIASES: dict[str, str] = {
+    "москва": "moscow", "мск": "moscow", "msk": "moscow", "moscow": "moscow",
+    "спб": "spb", "питер": "spb", "петербург": "spb", "санкт петербург": "spb",
+    "санкт-петербург": "spb", "spb": "spb", "piter": "spb",
+    "казань": "moscow", "kazan": "moscow", "минск": "moscow", "minsk": "moscow", "волгоград": "moscow",
+    "калининград": "kaliningrad", "kaliningrad": "kaliningrad",
+    "самара": "samara", "samara": "samara",
+    "екатеринбург": "ekaterinburg", "ekaterinburg": "ekaterinburg", "екб": "ekaterinburg",
+    "омск": "novosibirsk", "omsk": "novosibirsk",
+    "новосибирск": "novosibirsk", "novosibirsk": "novosibirsk", "нск": "novosibirsk",
+    "красноярск": "krasnoyarsk", "krasnoyarsk": "krasnoyarsk",
+    "иркутск": "irkutsk", "irkutsk": "irkutsk",
+    "якутск": "vladivostok", "yakutsk": "vladivostok",
+    "владивосток": "vladivostok", "vladivostok": "vladivostok",
+    "хабаровск": "vladivostok", "khabarovsk": "vladivostok",
+}
+
+
+def tz_offset(hours: float) -> timezone:
+    return timezone(timedelta(hours=hours))
+
+
+def normalize_tz_city(raw: Optional[str]) -> Optional[str]:
+    """«Питер» / «СПб» / «Казань» / «Екатеринбург» → код города («spb», «moscow», ...)."""
+    if not raw:
+        return None
+    key = raw.strip().lower().replace("ё", "е")
+    key = re.sub(r"[\s\-]+", " ", key)
+    if key in _TZ_ALIASES:
+        return _TZ_ALIASES[key]
+    # поиск по названию города без дефиса: «санкт петербург»
+    compact = key.replace(" ", "")
+    for alias, code in _TZ_ALIASES.items():
+        if alias.replace(" ", "") == compact:
+            return code
+    return None
+
+
+def tz_label_for(code: Optional[str]) -> tuple[str, float]:
+    return _BY_CITY.get(code or DEFAULT_TZ, _BY_CITY[DEFAULT_TZ])
+
+
+def tz_for_code(code: Optional[str]) -> timezone:
+    _, hours = tz_label_for(code)
+    return tz_offset(hours)
+
+
+def tz_short(label: str) -> str:
+    return {
+        "Москва": "МСК",
+        "Санкт-Петербург": "СПб",
+        "Калининград": "КЛГ",
+        "Самара": "СМР",
+        "Екатеринбург": "ЕКБ",
+        "Новосибирск": "НСК",
+        "Красноярск": "КРК",
+        "Иркутск": "ИРК",
+        "Владивосток": "ВЛД",
+    }.get(label, label)
 
 MIN_OFFSET_SECONDS = 1
 MAX_OFFSET_SECONDS = 365 * 24 * 3600  # год — разумный максимум
@@ -86,22 +162,26 @@ HELP_TEXT = (
     "❓ <b>Помощь</b>\n\n"
     "<b>Команды</b>\n"
     "/start — меню\n"
-    "/add &lt;текст&gt; — добавить задачу\n"
+    "/add &lt;текст&gt; — добавить задачу (бот спросит время напоминания)\n"
     "/list — список задач\n"
     "/done &lt;номер&gt; — отметить выполненной\n"
     "/undone &lt;номер&gt; — вернуть в работу\n"
     "/del &lt;номер&gt; — удалить задачу\n"
     "/remind &lt;номер&gt; &lt;время&gt; — поставить напоминание\n"
+    "/tz — выбрать часовой пояс (город)\n"
     "/cancel — отменить текущее действие\n"
     "/help — эта справка\n\n"
-    "<b>Форматы времени для /remind</b>\n"
+    "<b>Форматы времени</b>\n"
     "• <code>30s</code> — через 30 секунд\n"
     "• <code>5m</code>, <code>10m</code> — через 5 / 10 минут\n"
     "• <code>1h</code>, <code>2h</code> — через 1 / 2 часа\n"
     "• <code>1d</code> — через сутки\n"
     "• <code>через 5 минут</code> — текстом\n"
     "• <code>в 15:30</code> — сегодня или завтра в это время\n\n"
-    "Время вводится и показывается по московскому времени (UTC+3)."
+    "<b>Часовой пояс</b>\n"
+    "Время «в 15:30» и все показания напоминаний считаются по городу, который ты выберешь командой /tz\n"
+    "(Москва, Санкт-Петербург, Екатеринбург, Новосибирск, Владивосток и др.).\n"
+    "По умолчанию — Москва (UTC+3). Для времени в другом городе напиши пояс в сообщении: <code>в 15:30 Мск</code> или <code>в 15:30 СПб</code>."
 )
 
 
@@ -156,9 +236,15 @@ def parse_iso(value: Optional[str]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def fmt_local(dt: datetime, with_time: bool = True) -> str:
-    local = dt.astimezone(USER_TZ)
+def fmt_local(dt: datetime, with_time: bool = True, tz: Optional[timezone] = None) -> str:
+    local = dt.astimezone(tz or USER_TZ)
     return local.strftime("%d.%m.%Y %H:%M") if with_time else local.strftime("%d.%m.%Y")
+
+
+def fmt_user_local(dt: datetime, tz_code: Optional[str], with_time: bool = True) -> str:
+    """Время в часовом поясе пользователя + метка города (например «28.12.2026 15:30 · СПб»)."""
+    label, hours = tz_label_for(tz_code)
+    return f"{fmt_local(dt, with_time, tz_offset(hours))} · {tz_short(label)}"
 
 
 # Алиасы единиц измерения → секунды. Разбор идёт по токенам «число + единица».
@@ -245,8 +331,8 @@ def parse_delay_text(token: str) -> Optional[timedelta]:
     return None
 
 
-def parse_time_of_day(token: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
-    """«15:30» / «в 15:30» / «15.30» → ближайший момент в часовом поясе USER_TZ (в UTC)."""
+def parse_time_of_day(token: str, now_utc: Optional[datetime] = None, tz: Optional[timezone] = None) -> Optional[datetime]:
+    """«15:30» / «в 15:30» / «15.30» → ближайший момент в часовом поясе пользователя (в UTC)."""
     token = token.strip().lower()
     match = _TIME_ONLY_RE.match(token) or _TIME_WITH_PREFIX_RE.search(token)
     if not match:
@@ -255,19 +341,20 @@ def parse_time_of_day(token: str, now_utc: Optional[datetime] = None) -> Optiona
     if hour > 23 or minute > 59:
         return None
 
-    now_local = (now_utc or utc_now()).astimezone(USER_TZ)
+    user_tz = tz or USER_TZ
+    now_local = (now_utc or utc_now()).astimezone(user_tz)
     target = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if target <= now_local:
         target += timedelta(days=1)  # время уже прошло — ставим на завтра
     return target.astimezone(timezone.utc)
 
 
-def parse_remind_time(raw: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
+def parse_remind_time(raw: str, now_utc: Optional[datetime] = None, tz: Optional[timezone] = None) -> Optional[datetime]:
     """
     Единый разбор форматов /remind:
       • 30s, 5m, 10m, 1h, 2h, 1d, 1h30m, 00:10:00 — относительно текущего момента
       • «через 5 минут», «через час» — относительно текущего момента
-      • «в 15:30» — сегодня/завтра в 15:30 (часовой пояс USER_TZ)
+      • «в 15:30» — сегодня/завтра в 15:30 (часовой пояс пользователя; по умолчанию UTC+3)
     Возвращает момент в UTC или None, если формат не распознан.
     """
     text = " ".join((raw or "").replace("ё", "е").lower().split())
@@ -286,7 +373,7 @@ def parse_remind_time(raw: str, now_utc: Optional[datetime] = None) -> Optional[
     # 2) «в 15:30» / «at 15:30» / «15:30»
     m = re.match(r"^(?:в|at)\s*(\d{1,2})[:.](\d{2})$", text) or _TIME_ONLY_RE.match(text)
     if m:
-        return parse_time_of_day(text, now)
+        return parse_time_of_day(text, now, tz)
 
     # 3) «30s», «5m», «1h30m», «00:05:30», «час», «неделю»
     delta = parse_delay_text(text)
@@ -447,7 +534,8 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     user_id    INTEGER PRIMARY KEY,
     username   TEXT,
-    first_name TEXT
+    first_name TEXT,
+    timezone   TEXT DEFAULT 'moscow'
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -463,6 +551,18 @@ CREATE INDEX IF NOT EXISTS idx_tasks_remind ON tasks(remind_at);
 """
 
 
+async def _ensure_user_tz_column() -> None:
+    """Миграция для уже существующей БД (users создана до появления timezone)."""
+    async with aiosqlite.connect(db_path()) as conn:
+        cursor = await conn.execute("PRAGMA table_info(users)")
+        cols = [row[1] for row in await cursor.fetchall()]
+        await cursor.close()
+        if "timezone" not in cols:
+            await conn.execute("ALTER TABLE users ADD COLUMN timezone TEXT DEFAULT 'moscow'")
+            await conn.commit()
+            log.info("БД: добавлена колонка users.timezone (по умолчанию moscow)")
+
+
 def db_path() -> str:
     return DATABASE_PATH or "./bot.db"
 
@@ -475,6 +575,7 @@ async def init_db() -> None:
     async with aiosqlite.connect(path) as conn:
         await conn.executescript(SCHEMA_SQL)
         await conn.commit()
+    await _ensure_user_tz_column()
     log.info("SQLite готова: %s", path)
 
 
@@ -491,6 +592,25 @@ async def upsert_user(user_id: int, username: Optional[str], first_name: Optiona
             (user_id, username, first_name),
         )
         await conn.commit()
+
+
+async def get_user_tz(user_id: int) -> str:
+    async with aiosqlite.connect(db_path()) as conn:
+        cursor = await conn.execute("SELECT timezone FROM users WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+    code = row[0] if row else None
+    return code if code in _BY_CITY else DEFAULT_TZ
+
+
+async def set_user_tz(user_id: int, tz_code: str) -> None:
+    async with aiosqlite.connect(db_path()) as conn:
+        await conn.execute("UPDATE users SET timezone = ? WHERE user_id = ?", (tz_code, user_id))
+        await conn.commit()
+
+
+async def get_user_tz_obj(user_id: int) -> timezone:
+    return tz_for_code(await get_user_tz(user_id))
 
 
 async def add_task(user_id: int, text: str, deadline: Optional[str] = None) -> int:
@@ -618,6 +738,12 @@ class AddTask(StatesGroup):
 
 class AddReminder(StatesGroup):
     waiting_time = State()
+    waiting_tz = State()  # выбор часового пояса перед вводом времени
+
+
+class TaskReminder(StatesGroup):
+    """Спрашиваем время напоминания сразу после добавления задачи."""
+    waiting_time = State()
 
 
 # --------------------------------------------------------------------------- #
@@ -629,11 +755,13 @@ MENU_KEYBOARD: list[list[dict]] = [
         {"text": "➕ Добавить", "callback_data": "menu:add"},
         {"text": "📋 Список", "callback_data": "menu:list"},
         {"text": "❓ Помощь", "callback_data": "menu:help"},
-    ]
+    ],
+    [{"text": "🌍 Часовой пояс", "callback_data": "tz:menu"}],
 ]
 
 HELP_KEYBOARD: list[list[dict]] = [
     [{"text": "➕ Добавить", "callback_data": "menu:add"}, {"text": "📋 Список", "callback_data": "menu:list"}],
+    [{"text": "🌍 Часовой пояс", "callback_data": "tz:menu"}],
     [{"text": "🏠 В меню", "callback_data": "menu:home"}],
 ]
 
@@ -649,6 +777,69 @@ REMIND_KEYBOARD: list[list[dict]] = [
     [{"text": "❌ Отмена", "callback_data": "fsm:cancel"}],
 ]
 
+# Клавиатура «спросить время после добавления задачи»: точное время или без напоминания.
+TASK_REMIND_KEYBOARD: list[list[dict]] = [
+    [{"text": "⏰ Выбрать время", "callback_data": "tr:time"}, {"text": "Без напоминания", "callback_data": "tr:none"}],
+    [{"text": "30s", "callback_data": "tr:30s"}, {"text": "5m", "callback_data": "tr:5m"},
+     {"text": "10m", "callback_data": "tr:10m"}],
+    [{"text": "1h", "callback_data": "tr:1h"}, {"text": "2h", "callback_data": "tr:2h"},
+     {"text": "1d", "callback_data": "tr:1d"}],
+]
+
+# Клавиатура выбора часового пояса пользователя.
+TZ_KEYBOARD: list[list[dict]] = [
+    [{"text": "Москва (МСК)", "callback_data": "tz:moscow"}, {"text": "Санкт-Петербург (СПб)", "callback_data": "tz:spb"}],
+    [{"text": "Калининград", "callback_data": "tz:kaliningrad"}, {"text": "Самара", "callback_data": "tz:samara"},
+     {"text": "Екатеринбург", "callback_data": "tz:ekaterinburg"}],
+    [{"text": "Новосибирск", "callback_data": "tz:novosibirsk"}, {"text": "Красноярск", "callback_data": "tz:krasnoyarsk"},
+     {"text": "Иркутск", "callback_data": "tz:irkutsk"}],
+    [{"text": "Владивосток", "callback_data": "tz:vladivostok"}, {"text": "❌ Отмена", "callback_data": "fsm:cancel"}],
+]
+
+
+def tz_prompt_text(current_code: Optional[str] = None) -> str:
+    label, hours = tz_label_for(current_code)
+    sign = "+" if hours >= 0 else "-"
+    return (
+        "🌍 <b>В каком часовом поясе ты находишься?</b>\n\n"
+        f"Сейчас выбран: <b>{esc(label)}</b> (UTC{sign}{abs(hours):g}).\n"
+        "Выбери город кнопкой ниже или напиши название: <i>Москва</i>, <i>Питер</i>, <i>Екатеринбург</i>, <i>Владивосток</i>…\n\n"
+        "От этого зависит, как понимать «в 15:30» — по твоему местному времени."
+    )
+
+
+def tz_set_text(code: str, used_for: str = "") -> str:
+    label, hours = tz_label_for(code)
+    sign = "+" if hours >= 0 else "-"
+    tail = f"\n{used_for}" if used_for else ""
+    return (
+        f"🌍 Часовой пояс: <b>{esc(label)}</b> (UTC{sign}{abs(hours):g}).\n"
+        "Время напоминаний теперь считается по нему."
+        f"{tail}\n\nИзменить пояс можно в любой момент: /tz"
+    )
+
+
+def weekday_ru(dt: datetime) -> str:
+    return ["пн", "вт", "ср", "чт", "пт", "сб", "вс"][dt.weekday()]
+
+
+def human_duration_ru(delta: timedelta) -> str:
+    """«через 2 дня 3 часа» — более читаемо, чем «2 дн. 3 ч.»."""
+    seconds = max(0, int(delta.total_seconds()))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days} дн.")
+    if hours:
+        parts.append(f"{hours} ч.")
+    if minutes:
+        parts.append(f"{minutes} мин.")
+    if not parts and secs:
+        parts.append(f"{secs} сек.")
+    return "через " + " ".join(parts) if parts else "сейчас"
+
 LIST_KEYBOARD: list[list[dict]] = [
     [{"text": "➕ Добавить", "callback_data": "menu:add"}, {"text": "🔄 Обновить", "callback_data": "menu:list"}],
     [{"text": "🏠 В меню", "callback_data": "menu:home"}],
@@ -659,19 +850,23 @@ HOME_KEYBOARD: list[list[dict]] = [
 ]
 
 
-def start_text(first_name: str) -> str:
+def start_text(first_name: str, tz_code: Optional[str] = None) -> str:
+    label, hours = tz_label_for(tz_code)
+    sign = "+" if hours >= 0 else "-"
     return (
         f"👋 Привет, <b>{esc(first_name)}</b>!\n\n"
         "Я — бот «<b>Список дел</b>» с напоминаниями.\n"
+        f"Часовой пояс: <b>{esc(label)}</b> (UTC{sign}{abs(hours):g}). Изменить: /tz\n\n"
         "Выбери действие в меню ниже или используй команды:\n\n"
         "<code>/add купить молоко</code> — добавить задачу\n"
         "<code>/list</code> — посмотреть список\n"
         "<code>/remind 1 5m</code> — напомнить о задаче №1 через 5 минут\n"
+        "<code>/tz</code> — выбрать город (Москва, СПб, …)\n"
         "<code>/help</code> — вся справка"
     )
 
 
-def task_line(number: int, task: dict[str, Any]) -> str:
+def task_line(number: int, task: dict[str, Any], tz: Optional[timezone] = None) -> str:
     emoji = "✅" if task.get("is_done") else "⬜"
     text = esc(task.get("text", ""))
     if task.get("is_done"):
@@ -680,23 +875,24 @@ def task_line(number: int, task: dict[str, Any]) -> str:
 
     remind_dt = parse_iso(task.get("remind_at"))
     if remind_dt and not task.get("is_done"):
-        line += f"\n     ⏰ Напоминание: {esc(fmt_local(remind_dt))} (через {esc(humanize_delta(remind_dt))})"
+        line += f"\n     ⏰ Напоминание: {esc(fmt_local(remind_dt, tz=tz))} ({esc(humanize_delta(remind_dt))})"
     deadline = task.get("deadline")
     if deadline:
         line += f"\n     📅 Дедлайн: {esc(deadline)}"
     return line
 
 
-def render_list(tasks: list[dict[str, Any]]) -> tuple[str, list[list[dict]]]:
+def render_list(tasks: list[dict[str, Any]], tz: Optional[timezone] = None, tz_code: Optional[str] = None) -> tuple[str, list[list[dict]]]:
     """Возвращает (HTML-текст списка, inline-клавиатура с кнопками действий)."""
+    label, _ = tz_label_for(tz_code)
     lines: list[str] = [
         "📋 <b>Твои задачи</b>",
-        "⬜ — активные, ✅ — выполненные.\n"
+        f"⬜ — активные, ✅ — выполненные. Время — по городу <b>{esc(label)}</b> (/tz).\n"
         "Номера ниже — это номера для /done, /del и /remind.\n",
     ]
     rows: list[list[dict]] = LIST_KEYBOARD
     for number, task in enumerate(tasks, start=1):
-        lines.append(task_line(number, task))
+        lines.append(task_line(number, task, tz))
 
     active = [t for t in tasks if not t.get("is_done")]
     if active:
@@ -738,8 +934,14 @@ async def show_tasks(target: Message) -> None:
             keyboard=MENU_KEYBOARD,
         )
         return
-    text, keyboard = render_list(tasks)
+    tz_code = await get_user_tz(target.from_user.id)
+    text, keyboard = render_list(tasks, tz_for_code(tz_code), tz_code)
     await answer(target, text, keyboard=keyboard)
+
+
+async def render_list_for(user_id: int, tasks: list[dict[str, Any]]) -> tuple[str, list[list[dict]]]:
+    tz_code = await get_user_tz(user_id)
+    return render_list(tasks, tz_for_code(tz_code), tz_code)
 
 
 # --------------------------------------------------------------------------- #
@@ -760,7 +962,33 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await ensure_user(message)
     first_name = message.from_user.first_name if message.from_user else "друг"
-    await answer(message, start_text(first_name), keyboard=MENU_KEYBOARD)
+    tz_code = await get_user_tz(message.from_user.id)
+    await answer(message, start_text(first_name, tz_code), keyboard=MENU_KEYBOARD)
+
+
+@router.message(Command("tz"))
+async def cmd_tz(message: Message, command: CommandObject, state: FSMContext) -> None:
+    await ensure_user(message)
+    raw = (command.args or "").strip()
+    if raw:
+        code = normalize_tz_city(raw)
+        if code is None:
+            await answer(
+                message,
+                "🌍 Не знаю такой город.\n\n"
+                "Напиши название как на кнопке, например: <i>Москва</i>, <i>Питер</i>, <i>Екатеринбург</i>, <i>Владивосток</i>.\n"
+                "Или выбери кнопкой: /tz",
+                keyboard=TZ_KEYBOARD,
+            )
+            return
+        await set_user_tz(message.from_user.id, code)
+        await state.clear()
+        await answer(message, tz_set_text(code), keyboard=MENU_KEYBOARD)
+        return
+
+    current = await get_user_tz(message.from_user.id)
+    await state.set_state(AddReminder.waiting_tz)
+    await answer(message, tz_prompt_text(current), keyboard=TZ_KEYBOARD)
 
 
 @router.message(Command("help"))
@@ -788,6 +1016,29 @@ async def cmd_list(message: Message) -> None:
 # ---- /add ----
 
 
+def task_added_header(task_id: int, text: str) -> str:
+    return f"✅ Задача #{task_id} добавлена:\n<b>{esc(text)}</b>"
+
+
+async def ask_task_reminder(message: Message, state: FSMContext, task_id: int, text: str) -> None:
+    """После добавления задачи спрашиваем, когда о ней напомнить (в часовом поясе пользователя)."""
+    tz_code = await get_user_tz(message.from_user.id)
+    label, hours = tz_label_for(tz_code)
+    sign = "+" if hours >= 0 else "-"
+    await state.set_state(TaskReminder.waiting_time)
+    await state.update_data(remind_task_id=task_id, remind_task_number=await task_number_for(message.from_user.id, task_id))
+    await answer(
+        message,
+        task_added_header(task_id, text)
+        + "\n\n⏰ <b>Когда напомнить?</b>\n"
+        f"Время считается по городу <b>{esc(label)}</b> (UTC{sign}{abs(hours):g}).\n\n"
+        "Напиши время: <code>30s</code>, <code>5m</code>, <code>10m</code>, <code>1h</code>, <code>2h</code>, "
+        "<code>через 5 минут</code>, <code>в 15:30</code>\n"
+        "Или выбери кнопкой ниже. Если напоминание не нужно — «Без напоминания».",
+        keyboard=TASK_REMIND_KEYBOARD,
+    )
+
+
 @router.message(Command("add"))
 async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -> None:
     await ensure_user(message)
@@ -813,13 +1064,7 @@ async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -
                 "Дедлайн сохраняется справочно (напоминание ставится командой /remind).",
             )
         task_id = await add_task(message.from_user.id, text, deadline)
-        number = await task_number_for(message.from_user.id, task_id)
-        await answer(
-            message,
-            f"✅ Задача #{task_id} добавлена:\n<b>{esc(text)}</b>\n\n"
-            f"⏰ Поставить напоминание: <code>/remind {number} 5m</code>",
-            keyboard=MENU_KEYBOARD,
-        )
+        await ask_task_reminder(message, state, task_id, text)
         return
 
     await state.set_state(AddTask.waiting_text)
@@ -850,14 +1095,7 @@ async def process_add_text(message: Message, state: FSMContext) -> None:
         return
     await ensure_user(message)
     task_id = await add_task(message.from_user.id, text)
-    await state.clear()
-    number = await task_number_for(message.from_user.id, task_id)
-    await answer(
-        message,
-        f"✅ Задача #{task_id} добавлена:\n<b>{esc(text)}</b>\n\n"
-        f"⏰ Поставить напоминание: <code>/remind {number} 5m</code>",
-        keyboard=MENU_KEYBOARD,
-    )
+    await ask_task_reminder(message, state, task_id, text)
 
 
 # ---- /done, /undone ----
@@ -966,14 +1204,61 @@ async def cmd_del(message: Message, command: CommandObject) -> None:
 # ---- /remind ----
 
 
-def remind_format_error_text() -> str:
+def remind_format_error_text(tz_code: Optional[str] = None) -> str:
+    label, hours = tz_label_for(tz_code)
+    sign = "+" if hours >= 0 else "-"
     return (
         "⚠️ <b>Не понял время</b> — не удалось разобрать его.\n\n"
         "Поддерживаемые форматы:\n"
         "• <code>30s</code>, <code>5m</code>, <code>10m</code>, <code>1h</code>, <code>2h</code>, <code>1d</code>\n"
         "• <code>через 5 минут</code>, <code>через час</code>\n"
-        "• <code>в 15:30</code>"
+        f"• <code>в 15:30</code> — по твоему городу {esc(label)} (UTC{sign}{abs(hours):g}), можно добавить пояс: <code>в 15:30 СПб</code>"
     )
+
+
+def split_city_time(raw: str, default_tz: timezone) -> tuple[str, timezone]:
+    """«в 15:30 СПб» / «15:30 Мск» → (время, tz города). Без города — tz пользователя."""
+    text = (raw or "").strip()
+    if not text:
+        return text, default_tz
+    # Ищем в конце сообщения название города/префикс пояса: «в 15:30 спб», «15:30 мск»
+    m = re.match(r"^(.*?)\s+([A-Za-zА-Яа-яЁё\-]+)$", text)
+    if m:
+        left, city = m.group(1).strip(), m.group(2)
+        code = normalize_tz_city(city)
+        if code and left:
+            return left, tz_for_code(code)
+    return text, default_tz
+
+
+def reminder_confirmed_text(task: dict[str, Any], number: int, parsed: datetime, tz_code: Optional[str]) -> str:
+    label = tz_label_for(tz_code)[0]
+    return (
+        f"⏰ <b>Напоминание установлено</b>\n\n"
+        f"Задача <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
+        f"Когда: <b>{esc(fmt_user_local(parsed, tz_code))}</b>, {esc(human_duration_ru(parsed - utc_now()))}\n"
+        f"Часовой пояс: {esc(label)} (/tz)\n\n"
+        "В нужный момент пришлю сообщение — можно ничего не держать в голове 😉"
+    )
+
+
+async def schedule_reminder(message: Message, task: dict[str, Any], number: int, raw_time: str, state: FSMContext) -> bool:
+    """Общий путь установки напоминания: разбор времени в поясе пользователя → БД → подтверждение."""
+    tz_code = await get_user_tz(message.from_user.id)
+    time_part, tz = split_city_time(raw_time, tz_for_code(tz_code))
+    parsed = parse_remind_time(time_part, tz=tz)
+    if parsed is None:
+        await answer(
+            message,
+            remind_format_error_text(tz_code) + "\n\nПопробуй ещё раз или нажми «❌ Отмена».",
+            keyboard=REMIND_KEYBOARD,
+        )
+        return False
+
+    await set_reminder(int(task["id"]), message.from_user.id, dt_to_iso(parsed))
+    await state.clear()
+    await answer(message, reminder_confirmed_text(task, number, parsed, tz_code), keyboard=MENU_KEYBOARD)
+    return True
 
 
 @router.message(Command("remind"))
@@ -1017,11 +1302,13 @@ async def cmd_remind(message: Message, command: CommandObject, state: FSMContext
         await state.set_state(AddReminder.waiting_time)
         await state.update_data(remind_task_id=int(task["id"]), remind_task_number=number)
         existing = parse_iso(task.get("remind_at"))
-        note = f"\nТекущее напоминание: <b>{esc(fmt_local(existing))}</b>" if existing else ""
+        tz_code = await get_user_tz(message.from_user.id)
+        label = tz_label_for(tz_code)[0]
+        note = f"\nТекущее напоминание: <b>{esc(fmt_user_local(existing, tz_code))}</b>" if existing else ""
         await answer(
             message,
             f"⏰ Напоминание для задачи <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
-            f"{note}\n\n"
+            f"Часовой пояс: <b>{esc(label)}</b> (/tz){note}\n\n"
             "Выбери время кнопкой ниже или напиши:\n"
             "<code>30s</code>, <code>5m</code>, <code>10m</code>, <code>1h</code>, <code>2h</code>, "
             "<code>через 5 минут</code>, <code>в 15:30</code>",
@@ -1029,29 +1316,7 @@ async def cmd_remind(message: Message, command: CommandObject, state: FSMContext
         )
         return
 
-    await apply_reminder(message, task, number, time_raw)
-
-
-async def apply_reminder(message: Message, task: dict[str, Any], number: int, time_raw: str) -> bool:
-    parsed = parse_remind_time(time_raw)
-    if parsed is None:
-        await answer(
-            message,
-            remind_format_error_text() + f"\n\nПример: <code>/remind {number} 10m</code>",
-            keyboard=MENU_KEYBOARD,
-        )
-        return False
-
-    await set_reminder(int(task["id"]), message.from_user.id, dt_to_iso(parsed))
-    await answer(
-        message,
-        f"⏰ <b>Напоминание установлено</b>\n\n"
-        f"Задача <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
-        f"Когда: <b>{esc(fmt_local(parsed))}</b> — через {esc(humanize_delta(parsed))}\n\n"
-        "В нужный момент я пришлю сообщение — можно ничего не держать в голове 😉",
-        keyboard=MENU_KEYBOARD,
-    )
-    return True
+    await schedule_reminder(message, task, number, time_raw, state)
 
 
 @router.message(AddReminder.waiting_time)
@@ -1075,12 +1340,46 @@ async def process_remind_time(message: Message, state: FSMContext) -> None:
         await answer(message, "⚠️ Задача не найдена — возможно, она удалена. Открой /list.", keyboard=MENU_KEYBOARD)
         return
 
-    parsed = parse_remind_time(text)
+    await schedule_reminder(message, task, number, text, state)
+
+
+# ---- напоминание сразу после добавления задачи ----
+
+
+async def _task_from_state(message: Message, state: FSMContext) -> Optional[dict[str, Any]]:
+    data = await state.get_data()
+    task_id = data.get("remind_task_id")
+    if not task_id:
+        return None
+    return await get_task(int(task_id), message.from_user.id)
+
+
+@router.message(TaskReminder.waiting_time)
+async def process_task_remind_time(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    if not text:
+        await answer(
+            message,
+            "⚠️ Отправь время текстом, например <code>5m</code> или <code>в 15:30</code>, или нажми кнопку.",
+            keyboard=TASK_REMIND_KEYBOARD,
+        )
+        return
+
+    task = await _task_from_state(message, state)
+    number = int((await state.get_data()).get("remind_task_number") or 0)
+    if task is None:
+        await state.clear()
+        await answer(message, "⚠️ Задача не найдена — открой /list.", keyboard=MENU_KEYBOARD)
+        return
+
+    tz_code = await get_user_tz(message.from_user.id)
+    time_part, tz = split_city_time(text, tz_for_code(tz_code))
+    parsed = parse_remind_time(time_part, tz=tz)
     if parsed is None:
         await answer(
             message,
-            remind_format_error_text() + "\n\nПопробуй ещё раз или нажми «❌ Отмена».",
-            keyboard=REMIND_KEYBOARD,
+            remind_format_error_text(tz_code) + "\n\nИли нажми «Без напоминания».",
+            keyboard=TASK_REMIND_KEYBOARD,
         )
         return
 
@@ -1088,11 +1387,120 @@ async def process_remind_time(message: Message, state: FSMContext) -> None:
     await state.clear()
     await answer(
         message,
-        f"⏰ <b>Напоминание установлено</b>\n\n"
-        f"Задача <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
-        f"Когда: <b>{esc(fmt_local(parsed))}</b> — через {esc(humanize_delta(parsed))}",
+        reminder_confirmed_text(task, number, parsed, tz_code),
         keyboard=MENU_KEYBOARD,
     )
+
+
+@router.callback_query(F.data.startswith("tr:"))
+async def cb_task_remind(callback: CallbackQuery, state: FSMContext) -> None:
+    action = (callback.data or "").split(":", 1)[1]
+    data = await state.get_data()
+    task_id = data.get("remind_task_id")
+    number = int(data.get("remind_task_number") or 0)
+    task = await get_task(int(task_id), callback.from_user.id) if task_id else None
+    if task is None:
+        await state.clear()
+        await answer_callback(callback, "⚠️ Задача не найдена — открой /list", alert=True)
+        return
+
+    if action == "none":
+        await state.clear()
+        await answer_callback(callback, "👍 Без напоминания")
+        if callback.message is not None:
+            await answer(
+                callback.message,
+                f"✅ Задача #{task['id']} сохранена:\n<b>{esc(task['text'])}</b>\n\n"
+                "Напоминание не поставлено. Поставить позже: /remind",
+                keyboard=MENU_KEYBOARD,
+            )
+        return
+
+    if action == "time":
+        tz_code = await get_user_tz(callback.from_user.id)
+        label = tz_label_for(tz_code)[0]
+        await answer_callback(callback, "✏️ Напиши время сообщением")
+        if callback.message is not None:
+            await answer(
+                callback.message,
+                f"⏰ Напиши время для задачи <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
+                f"Часовой пояс: <b>{esc(label)}</b> (/tz)\n\n"
+                "Например: <code>в 15:30</code>, <code>через 2 часа</code>, <code>30s</code>",
+                keyboard=ADD_KEYBOARD,
+            )
+        return
+
+    # быстрые варианты: tr:30s, tr:5m, ...
+    parsed = parse_remind_time(action)
+    if parsed is None:
+        await answer_callback(callback, "⚠️ Не понял время")
+        return
+    tz_code = await get_user_tz(callback.from_user.id)
+    await set_reminder(int(task["id"]), callback.from_user.id, dt_to_iso(parsed))
+    await state.clear()
+    await answer_callback(callback, f"⏰ Напомню: {fmt_user_local(parsed, tz_code)}")
+    if callback.message is not None:
+        await answer(
+            callback.message,
+            reminder_confirmed_text(task, number, parsed, tz_code),
+            keyboard=MENU_KEYBOARD,
+        )
+        with contextlib.suppress(TelegramAPIError):
+            await callback.message.edit_reply_markup(reply_markup=None)
+
+
+# ---- часовой пояс ----
+
+
+@router.message(AddReminder.waiting_tz)
+async def process_tz_text(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    code = normalize_tz_city(text)
+    if code is None:
+        await answer(
+            message,
+            "🌍 Не знаю такой город.\n\n"
+            "Примеры: <i>Москва</i>, <i>Питер</i>, <i>Казань</i>, <i>Екатеринбург</i>, <i>Новосибирск</i>, <i>Владивосток</i>.\n"
+            "Или выбери кнопкой ниже.",
+            keyboard=TZ_KEYBOARD,
+        )
+        return
+    await set_user_tz(message.from_user.id, code)
+    await state.clear()
+    await answer(message, tz_set_text(code), keyboard=MENU_KEYBOARD)
+
+
+@router.callback_query(F.data == "tz:menu")
+async def cb_tz_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    current = await get_user_tz(callback.from_user.id)
+    await state.set_state(AddReminder.waiting_tz)
+    await answer_callback(callback, "🌍 Выбери город")
+    if callback.message is not None:
+        with contextlib.suppress(TelegramAPIError):
+            await callback.message.edit_text(
+                tz_prompt_text(current), parse_mode=ParseMode.HTML,
+                reply_markup=build_keyboard(TZ_KEYBOARD),
+            )
+
+
+@router.callback_query(F.data.startswith("tz:"))
+async def cb_tz_select(callback: CallbackQuery, state: FSMContext) -> None:
+    code = (callback.data or "").split(":", 1)[1]
+    if code not in _BY_CITY:
+        normalized = normalize_tz_city(code)
+        if normalized is None:
+            await answer_callback(callback, "⚠️ Неизвестный город")
+            return
+        code = normalized
+    await set_user_tz(callback.from_user.id, code)
+    await state.clear()
+    await answer_callback(callback, f"🌍 Пояс: {tz_label_for(code)[0]}")
+    if callback.message is not None:
+        with contextlib.suppress(TelegramAPIError):
+            await callback.message.edit_text(
+                tz_set_text(code), parse_mode=ParseMode.HTML,
+                reply_markup=build_keyboard(MENU_KEYBOARD),
+            )
 
 
 @router.message()
@@ -1101,7 +1509,14 @@ async def fallback_message(message: Message, state: FSMContext) -> None:
     current = await state.get_state()
     if current is not None:
         # Сообщение без текста (фото/стикер/голос) в FSM-шаге — ждём текст.
-        keyboard = REMIND_KEYBOARD if current == AddReminder.waiting_time.state else ADD_KEYBOARD
+        if current == TaskReminder.waiting_time.state:
+            keyboard = TASK_REMIND_KEYBOARD
+        elif current == AddReminder.waiting_time.state:
+            keyboard = REMIND_KEYBOARD
+        elif current == AddReminder.waiting_tz.state:
+            keyboard = TZ_KEYBOARD
+        else:
+            keyboard = ADD_KEYBOARD
         await answer(
             message,
             "⚠️ Нужен именно текст. Отправь сообщение с текстом или нажми «❌ Отмена».",
@@ -1125,9 +1540,10 @@ async def fallback_message(message: Message, state: FSMContext) -> None:
 async def cb_menu_home(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     first_name = callback.from_user.first_name or "друг"
+    tz_code = await get_user_tz(callback.from_user.id)
     if callback.message is not None:
         await callback.message.edit_text(
-            start_text(first_name),
+            start_text(first_name, tz_code),
             parse_mode=ParseMode.HTML,
             reply_markup=build_keyboard(MENU_KEYBOARD),
         )
@@ -1158,7 +1574,7 @@ async def cb_menu_list(callback: CallbackQuery) -> None:
             reply_markup=build_keyboard(MENU_KEYBOARD),
         )
         return
-    text, keyboard = render_list(tasks)
+    text, keyboard = await render_list_for(callback.from_user.id, tasks)
     # Если сообщение без текста (например, фото) — edit_text упадёт, тогда отправим новое.
     try:
         await callback.message.edit_text(
@@ -1239,7 +1655,7 @@ async def cb_task_done(callback: CallbackQuery) -> None:
     if not tasks:
         await answer(callback.message, "📋 Список задач пуст.", keyboard=MENU_KEYBOARD)
         return
-    text, keyboard = render_list(tasks)
+    text, keyboard = await render_list_for(callback.from_user.id, tasks)
     text += f"\n\n✅ Задача выполнена: <s>{esc(task['text'])}</s>"
     extra = [[{"text": "↩️ Отменить", "callback_data": f"undone:{task_id}:0"}]]
     with contextlib.suppress(TelegramAPIError):
@@ -1356,11 +1772,14 @@ async def cb_remind_ask(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.set_state(AddReminder.waiting_time)
     await state.update_data(remind_task_id=task_id, remind_task_number=number)
+    tz_code = await get_user_tz(callback.from_user.id)
+    label = tz_label_for(tz_code)[0]
     await answer_callback(callback, "⏰ Выбери время")
     if callback.message is not None:
         await answer(
             callback.message,
-            f"⏰ Напоминание для задачи <b>{number}</b>: <i>{esc(task['text'])}</i>\n\n"
+            f"⏰ Напоминание для задачи <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
+            f"Часовой пояс: <b>{esc(label)}</b> (/tz)\n\n"
             "Выбери время кнопкой ниже или напиши:\n"
             "<code>30s</code>, <code>5m</code>, <code>10m</code>, <code>1h</code>, <code>2h</code>, "
             "<code>через 5 минут</code>, <code>в 15:30</code>",
@@ -1381,19 +1800,18 @@ async def cb_remind_quick(callback: CallbackQuery, state: FSMContext) -> None:
         await answer_callback(callback, "⚠️ Задача не найдена — открой /list", alert=True)
         return
 
-    parsed = parse_remind_time(time_raw)
+    tz_code = await get_user_tz(callback.from_user.id)
+    parsed = parse_remind_time(time_raw, tz=tz_for_code(tz_code))
     if parsed is None:
         await answer_callback(callback, "⚠️ Не понял время")
         return
     await set_reminder(int(task["id"]), callback.from_user.id, dt_to_iso(parsed))
     await state.clear()
-    await answer_callback(callback, f"⏰ Напомню в {fmt_local(parsed)}")
+    await answer_callback(callback, f"⏰ Напомню: {fmt_user_local(parsed, tz_code)}")
     if callback.message is not None:
         await answer(
             callback.message,
-            f"⏰ <b>Напоминание установлено</b>\n\n"
-            f"Задача <b>{number}</b>: <i>{esc(task['text'])}</i>\n"
-            f"Когда: <b>{esc(fmt_local(parsed))}</b> — через {esc(humanize_delta(parsed))}",
+            reminder_confirmed_text(task, number, parsed, tz_code),
             keyboard=MENU_KEYBOARD,
         )
         with contextlib.suppress(TelegramAPIError):
@@ -1410,7 +1828,7 @@ async def refresh_list_message(callback: CallbackQuery) -> None:
             MENU_KEYBOARD,
         )
     else:
-        text, keyboard = render_list(tasks)
+        text, keyboard = await render_list_for(callback.from_user.id, tasks)
     try:
         await callback.message.edit_text(
             text, parse_mode=ParseMode.HTML, reply_markup=build_keyboard(keyboard)
@@ -1541,6 +1959,7 @@ async def configure_bot_ui(bot: Bot) -> None:
         BotCommand(command="done", description="Выполнить задачу по номеру"),
         BotCommand(command="del", description="Удалить задачу по номеру"),
         BotCommand(command="remind", description="Напоминание: /remind <номер> <время>"),
+        BotCommand(command="tz", description="Часовой пояс (город)"),
         BotCommand(command="cancel", description="Отменить действие"),
         BotCommand(command="help", description="Помощь"),
     ]
